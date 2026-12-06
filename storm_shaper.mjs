@@ -21,7 +21,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     interGroupcastDelayMs: 150,
     earlyFlushOnFullGroup: false,
     requireFullGroupMatch: true,
-    groupCacheTtlMs: 5000,
+    groupCacheTtlMs: 300000,
+    maxGroupcastVerifications: 64,
     rpcTimeoutMs: 4000,
     offlineTimeoutThreshold: 2,
     offlineCooldownMs: 30000,
@@ -108,11 +109,11 @@ export class StormShaperCore {
         this._coalesceTimer = null;
         /** @type {Map<string, { timer: ReturnType<typeof setTimeout>, targetState: 'ON' | 'OFF', epoch: number, attempt: number }>} */
         this._deviceTimers = new Map();
-        /** @type {Array<{ deviceId: string, targetState: 'ON' | 'OFF', epoch: number, attempt: number }>} */
-        this._verifyQueue = [];
+        /** @type {Map<string, { deviceId: string, targetState: 'ON' | 'OFF', epoch: number, attempt: number }>} */
+        this._verifyQueue = new Map();
         this._activeVerifications = 0;
-        /** @type {Array<{ deviceId: string, targetState: 'ON' | 'OFF', groupIds: string[], epoch: number }>} */
-        this._unicastQueue = [];
+        /** @type {Map<string, { deviceId: string, targetState: 'ON' | 'OFF', groupIds: string[], epoch: number }>} */
+        this._unicastQueue = new Map();
         this._activeUnicasts = 0;
         /** @type {Set<{ timer: ReturnType<typeof setTimeout>, resolve: () => void }>} */
         this._delayTimers = new Set();
@@ -133,6 +134,7 @@ export class StormShaperCore {
             verificationsScheduled: 0,
             verificationsRun: 0,
             verificationsCancelled: 0,
+            verificationsCapped: 0,
             passiveConfirmations: 0,
             healed: 0,
             exhausted: 0,
@@ -221,11 +223,11 @@ export class StormShaperCore {
         this._recordRpcSuccess(deviceId);
 
         let pending = this._deviceTimers.get(deviceId) ?? null;
-        let fromQueueIdx = -1;
+        let fromQueue = false;
         if (!pending) {
-            fromQueueIdx = this._verifyQueue.findIndex((item) => item.deviceId === deviceId);
-            if (fromQueueIdx !== -1) {
-                pending = this._verifyQueue[fromQueueIdx];
+            pending = this._verifyQueue.get(deviceId) ?? null;
+            if (pending) {
+                fromQueue = true;
             }
         }
         if (!pending) {
@@ -245,8 +247,8 @@ export class StormShaperCore {
         if (this._getEpoch(deviceId) !== pending.epoch) return false;
         if (pending.targetState !== actualState) return false;
 
-        if (fromQueueIdx !== -1) {
-            this._verifyQueue.splice(fromQueueIdx, 1);
+        if (fromQueue) {
+            this._verifyQueue.delete(deviceId);
             this._stats.verificationsCancelled += 1;
         } else {
             this._cancelDeviceTimer(deviceId, true);
@@ -319,8 +321,8 @@ export class StormShaperCore {
             this.timers.clearTimeout(meta.timer);
         }
         this._deviceTimers.clear();
-        this._verifyQueue.length = 0;
-        this._unicastQueue.length = 0;
+        this._verifyQueue.clear();
+        this._unicastQueue.clear();
         for (const entry of this._delayTimers) {
             this.timers.clearTimeout(entry.timer);
             entry.resolve();
@@ -349,7 +351,7 @@ export class StormShaperCore {
      * Number of devices with active verification or retry timers (including queued).
      */
     getPendingVerificationCount() {
-        return this._deviceTimers.size + this._verifyQueue.length;
+        return this._deviceTimers.size + this._verifyQueue.size;
     }
 
     _getEpoch(deviceId) {
@@ -377,29 +379,19 @@ export class StormShaperCore {
     }
 
     _hasQueuedVerification(deviceId) {
-        return this._verifyQueue.some((item) => item.deviceId === deviceId);
+        return this._verifyQueue.has(deviceId);
     }
 
     _removeQueuedVerification(deviceId) {
-        const idx = this._verifyQueue.findIndex((item) => item.deviceId === deviceId);
-        if (idx !== -1) {
-            this._verifyQueue.splice(idx, 1);
-            return true;
-        }
-        return false;
+        return this._verifyQueue.delete(deviceId);
     }
 
     _hasQueuedUnicast(deviceId) {
-        return this._unicastQueue.some((item) => item.deviceId === deviceId);
+        return this._unicastQueue.has(deviceId);
     }
 
     _removeQueuedUnicast(deviceId) {
-        const idx = this._unicastQueue.findIndex((item) => item.deviceId === deviceId);
-        if (idx !== -1) {
-            this._unicastQueue.splice(idx, 1);
-            return true;
-        }
-        return false;
+        return this._unicastQueue.delete(deviceId);
     }
 
     _shouldEarlyFlush(entry) {
@@ -827,6 +819,14 @@ export class StormShaperCore {
 
             if (this._stopped) return;
 
+            const rawMaxVerify = this.config.maxGroupcastVerifications;
+            const verifyCap =
+                typeof rawMaxVerify === 'number' && rawMaxVerify > 0
+                    ? Math.floor(rawMaxVerify)
+                    : Infinity;
+            let scheduledInGroupcast = 0;
+            let cappedInGroupcast = 0;
+
             members.forEach((entry, index) => {
                 const inflight = this._inflightGroupcast.get(entry.deviceId);
                 if (inflight && inflight.epoch === entry.epoch) {
@@ -839,9 +839,21 @@ export class StormShaperCore {
                 if (groupcastOk && entry.alreadyInState) {
                     return;
                 }
+                if (scheduledInGroupcast >= verifyCap) {
+                    cappedInGroupcast += 1;
+                    return;
+                }
+                scheduledInGroupcast += 1;
                 const delayMs = this.config.verifyDelayMs + index * this.config.staggerMs;
                 this._scheduleVerification(entry.deviceId, targetState, entry.epoch, 0, delayMs);
             });
+
+            if (cappedInGroupcast > 0) {
+                this._stats.verificationsCapped += cappedInGroupcast;
+                this.logger.debug(
+                    `StormShaper: capped post-groupcast verification sweep for "${groupId}" at ${verifyCap} reads (${cappedInGroupcast} member(s) skipped)`,
+                );
+            }
         } finally {
             for (const entry of members) {
                 const inflight = this._inflightGroupcast.get(entry.deviceId);
@@ -855,16 +867,18 @@ export class StormShaperCore {
 
     _enqueueDirectUnicast(entry) {
         if (this._stopped || this._getEpoch(entry.deviceId) !== entry.epoch) return;
-        this._removeQueuedUnicast(entry.deviceId);
-        this._unicastQueue.push(entry);
+        this._unicastQueue.delete(entry.deviceId);
+        this._unicastQueue.set(entry.deviceId, entry);
         this._drainUnicastQueue();
     }
 
     _drainUnicastQueue() {
         const limit = Math.max(1, Number(this.config.maxConcurrentUnicasts) || 1);
-        while (!this._stopped && this._activeUnicasts < limit && this._unicastQueue.length > 0) {
-            const next = this._unicastQueue.shift();
-            if (!next) break;
+        while (!this._stopped && this._activeUnicasts < limit && this._unicastQueue.size > 0) {
+            const first = this._unicastQueue.entries().next();
+            if (first.done) break;
+            const [deviceId, next] = first.value;
+            this._unicastQueue.delete(deviceId);
             if (this._getEpoch(next.deviceId) !== next.epoch) {
                 this._maybeCleanupEpoch(next.deviceId);
                 continue;
@@ -933,8 +947,8 @@ export class StormShaperCore {
             this._maybeCleanupEpoch(deviceId);
             return;
         }
-        this._removeQueuedVerification(deviceId);
-        this._verifyQueue.push({ deviceId, targetState, epoch, attempt });
+        this._verifyQueue.delete(deviceId);
+        this._verifyQueue.set(deviceId, { deviceId, targetState, epoch, attempt });
         this._drainVerificationQueue();
     }
 
@@ -943,10 +957,12 @@ export class StormShaperCore {
         while (
             !this._stopped &&
             this._activeVerifications < limit &&
-            this._verifyQueue.length > 0
+            this._verifyQueue.size > 0
         ) {
-            const next = this._verifyQueue.shift();
-            if (!next) break;
+            const first = this._verifyQueue.entries().next();
+            if (first.done) break;
+            const [deviceId, next] = first.value;
+            this._verifyQueue.delete(deviceId);
             if (this._getEpoch(next.deviceId) !== next.epoch) {
                 this._maybeCleanupEpoch(next.deviceId);
                 continue;
@@ -1156,6 +1172,12 @@ export class StormShaperExtension {
 
         if (typeof this.eventBus?.onGroupMembersChanged === 'function') {
             this.eventBus.onGroupMembersChanged(this, this._boundInvalidateTopologyCache);
+        }
+        if (typeof this.eventBus?.onGroupAdded === 'function') {
+            this.eventBus.onGroupAdded(this, this._boundInvalidateTopologyCache);
+        }
+        if (typeof this.eventBus?.onGroupRemoved === 'function') {
+            this.eventBus.onGroupRemoved(this, this._boundInvalidateTopologyCache);
         }
         if (typeof this.eventBus?.onEntityRenamed === 'function') {
             this.eventBus.onEntityRenamed(this, this._boundOnEntityLifecycleEvent);
@@ -1490,8 +1512,8 @@ export class StormShaperExtension {
             return this._topologyCache;
         }
 
-        const deviceGroupsByIeee = new Map();
-        const deviceGroupsByName = new Map();
+        const deviceGroupSetsByIeee = new Map();
+        const deviceGroupSetsByName = new Map();
         const groupMembersByName = new Map();
 
         const iter = typeof this.zigbee?.groupsIterator === 'function'
@@ -1505,7 +1527,7 @@ export class StormShaperExtension {
             const members = group?.zh?.members ?? group?.members;
             if (!Array.isArray(members)) continue;
 
-            const memberNames = [];
+            const memberNameSet = new Set();
             for (const m of members) {
                 const memberIeee = m?.getDevice?.()?.ieeeAddr ?? m?.deviceIeeeAddress ?? m?.ieeeAddr;
                 let resolvedName = null;
@@ -1518,43 +1540,44 @@ export class StormShaperExtension {
                 const memberName = resolvedName ?? m?.name ?? null;
 
                 if (memberIeee) {
-                    let groups = deviceGroupsByIeee.get(memberIeee);
+                    let groups = deviceGroupSetsByIeee.get(memberIeee);
                     if (!groups) {
-                        groups = [];
-                        deviceGroupsByIeee.set(memberIeee, groups);
+                        groups = new Set();
+                        deviceGroupSetsByIeee.set(memberIeee, groups);
                     }
-                    if (!groups.includes(groupName)) {
-                        groups.push(groupName);
-                    }
+                    groups.add(groupName);
                 }
 
                 if (memberName) {
-                    if (!memberNames.includes(memberName)) {
-                        memberNames.push(memberName);
-                    }
-                    let groups = deviceGroupsByName.get(memberName);
+                    memberNameSet.add(memberName);
+                    let groups = deviceGroupSetsByName.get(memberName);
                     if (!groups) {
-                        groups = [];
-                        deviceGroupsByName.set(memberName, groups);
+                        groups = new Set();
+                        deviceGroupSetsByName.set(memberName, groups);
                     }
-                    if (!groups.includes(groupName)) {
-                        groups.push(groupName);
-                    }
+                    groups.add(groupName);
                 }
 
                 if (m?.name && m.name !== memberName) {
-                    let groups = deviceGroupsByName.get(m.name);
+                    let groups = deviceGroupSetsByName.get(m.name);
                     if (!groups) {
-                        groups = [];
-                        deviceGroupsByName.set(m.name, groups);
+                        groups = new Set();
+                        deviceGroupSetsByName.set(m.name, groups);
                     }
-                    if (!groups.includes(groupName)) {
-                        groups.push(groupName);
-                    }
+                    groups.add(groupName);
                 }
             }
 
-            groupMembersByName.set(groupName, memberNames);
+            groupMembersByName.set(groupName, [...memberNameSet]);
+        }
+
+        const deviceGroupsByIeee = new Map();
+        for (const [ieee, groups] of deviceGroupSetsByIeee) {
+            deviceGroupsByIeee.set(ieee, [...groups]);
+        }
+        const deviceGroupsByName = new Map();
+        for (const [name, groups] of deviceGroupSetsByName) {
+            deviceGroupsByName.set(name, [...groups]);
         }
 
         this._topologyCache = {

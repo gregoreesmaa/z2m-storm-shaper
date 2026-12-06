@@ -3286,3 +3286,287 @@ test('Wave 2/3 defaults, bounded verification/unicast concurrency (no HoL blocki
     assert.equal(gc2.length, 2);
     assert.deepEqual(gc2[1], { at: 250, groupId: 'room_b', targetState: 'ON' });
 });
+
+test('Map-backed O(1) verification and unicast queues preserve FIFO order, supersede/cancel semantics, and epoch cleanup', async () => {
+    const clock = new FakeClock();
+    /** @type {Array<{ deviceId: string, resolve: () => void }>} */
+    const pendingUnicasts = [];
+    const unicastOrder = [];
+    /** @type {Array<{ deviceId: string, resolve: (state: 'ON' | 'OFF') => void }>} */
+    const pendingReads = [];
+    const readOrder = [];
+
+    const core = new StormShaperCore(
+        {
+            async sendGroupcast() {},
+            sendUnicast(deviceId) {
+                unicastOrder.push(deviceId);
+                return new Promise((resolve) => {
+                    pendingUnicasts.push({ deviceId, resolve });
+                });
+            },
+            readState(deviceId) {
+                readOrder.push(deviceId);
+                return new Promise((resolve) => {
+                    pendingReads.push({ deviceId, resolve });
+                });
+            },
+            getGroupMembers: () => ['v1', 'v2', 'v3', 'v4', 'v5'],
+        },
+        {
+            coalesceWindowMs: 50,
+            verifyDelayMs: 100,
+            staggerMs: 0,
+            maxConcurrentUnicasts: 1,
+            maxConcurrentVerifications: 1,
+        },
+        clock,
+    );
+
+    assert.ok(core._verifyQueue instanceof Map, '_verifyQueue must be Map-backed for O(1) ops');
+    assert.ok(core._unicastQueue instanceof Map, '_unicastQueue must be Map-backed for O(1) ops');
+
+    // 1. Unicast queue FIFO + middle-of-queue supersede.
+    for (const id of ['u1', 'u2', 'u3', 'u4']) {
+        core.enqueue(id, 'OFF', []);
+    }
+    await clock.advance(50);
+    assert.deepEqual(unicastOrder, ['u1'], 'only 1 unicast active at a time');
+    assert.equal(core._unicastQueue.size, 3, 'u2, u3, u4 waiting in Map queue');
+
+    // Supersede u3 in the middle of the queue; u2 and u4 must still drain in FIFO order.
+    core.supersede('u3');
+    assert.equal(core._unicastQueue.size, 2);
+    assert.equal(core._unicastQueue.has('u3'), false);
+
+    while (pendingUnicasts.length > 0) {
+        pendingUnicasts.shift().resolve();
+        await clock.flushMicrotasks();
+    }
+    assert.deepEqual(unicastOrder, ['u1', 'u2', 'u4'], 'unicast queue must drain FIFO skipping superseded u3');
+
+    // 2. Verification queue FIFO + middle-of-queue passive confirmState cancel + supersede.
+    for (const id of ['v1', 'v2', 'v3', 'v4', 'v5']) {
+        core.enqueue(id, 'OFF', ['g_fifo']);
+    }
+    await clock.advance(50); // groupcast fires
+    await clock.advance(100); // all 5 verification timers fire (staggerMs=0): v1 runs, v2..v5 queued
+    assert.deepEqual(readOrder, ['v1']);
+    assert.equal(core._verifyQueue.size, 4);
+    assert.equal(core.getPendingVerificationCount(), 4);
+
+    // Passive confirmation cancels v3 in O(1); supersede cancels v4 in O(1).
+    assert.equal(core.confirmState('v3', 'OFF'), true);
+    core.supersede('v4');
+    assert.equal(core._verifyQueue.size, 2);
+    assert.equal(core._verifyQueue.has('v3'), false);
+    assert.equal(core._verifyQueue.has('v4'), false);
+
+    while (pendingReads.length > 0) {
+        pendingReads.shift().resolve('OFF');
+        await clock.flushMicrotasks();
+    }
+
+    assert.deepEqual(readOrder, ['v1', 'v2', 'v5'], 'verify queue must drain FIFO skipping confirmed v3 and superseded v4');
+    assert.equal(core.getPendingVerificationCount(), 0);
+    assert.equal(core._epochs.size, 0, 'all epochs must clean up after queue drain');
+    assert.equal(clock.pendingCount, 0);
+});
+
+test('event-driven topology cache uses 5-minute safety TTL and invalidates on group/device lifecycle events', async () => {
+    assert.equal(DEFAULT_CONFIG.groupCacheTtlMs, 300000, 'default topology cache safety TTL should be 5 minutes');
+    assert.equal(DEFAULT_CONFIG.maxGroupcastVerifications, 64, 'default post-groupcast verification cap should be 64');
+
+    let groupsIteratorCalls = 0;
+    const listeners = {
+        groupMembersChanged: [],
+        groupAdded: [],
+        groupRemoved: [],
+        entityRenamed: [],
+        deviceRemoved: [],
+    };
+
+    const dev1 = { name: 'lamp_1', ieeeAddr: '0x1001', endpoint: () => ({ async command() {}, async read() { return { onOff: 0 }; } }) };
+    const groupA = {
+        name: 'living_room',
+        isGroup: () => true,
+        zh: { members: [{ deviceIeeeAddress: '0x1001', name: 'lamp_1' }], async command() {} },
+    };
+
+    const zigbee = {
+        resolveEntity(id) {
+            if (id === 'living_room') return groupA;
+            if (id === 'lamp_1' || id === '0x1001') return dev1;
+            return null;
+        },
+        groupsIterator() {
+            groupsIteratorCalls += 1;
+            return [groupA];
+        },
+    };
+
+    const eventBus = {
+        emitMQTTMessage() {},
+        onGroupMembersChanged(_owner, cb) { listeners.groupMembersChanged.push(cb); },
+        onGroupAdded(_owner, cb) { listeners.groupAdded.push(cb); },
+        onGroupRemoved(_owner, cb) { listeners.groupRemoved.push(cb); },
+        onEntityRenamed(_owner, cb) { listeners.entityRenamed.push(cb); },
+        onDeviceRemoved(_owner, cb) { listeners.deviceRemoved.push(cb); },
+        removeListeners() {
+            for (const arr of Object.values(listeners)) arr.length = 0;
+        },
+    };
+
+    const settings = { get: () => ({ mqtt: { base_topic: 'zigbee2mqtt' } }) };
+    const ext = new StormShaperExtension(zigbee, null, null, null, eventBus, settings, {
+        debug() {}, info() {}, warn() {}, error() {},
+    });
+
+    await ext.start();
+
+    // First lookup populates cache; subsequent lookups reuse it without rebuilding.
+    assert.deepEqual(ext._getGroupMembers('living_room'), ['lamp_1']);
+    assert.deepEqual(ext._getDeviceGroups('lamp_1', dev1), ['living_room']);
+    assert.equal(groupsIteratorCalls, 1);
+
+    // Simulate 10 seconds passing (well past old 5s TTL, well under 5-minute safety TTL): cache stays warm.
+    ext._topologyCache.builtAt -= 10000;
+    assert.deepEqual(ext._getGroupMembers('living_room'), ['lamp_1']);
+    assert.equal(groupsIteratorCalls, 1, 'cache must NOT rebuild after 10s under event-driven 5-min TTL');
+
+    // Event-driven invalidations trigger immediate rebuild on next lookup.
+    listeners.groupAdded[0]();
+    ext._getGroupMembers('living_room');
+    assert.equal(groupsIteratorCalls, 2, 'onGroupAdded must invalidate topology cache');
+
+    listeners.groupRemoved[0]();
+    ext._getGroupMembers('living_room');
+    assert.equal(groupsIteratorCalls, 3, 'onGroupRemoved must invalidate topology cache');
+
+    listeners.entityRenamed[0]({ from: 'lamp_1' });
+    ext._getGroupMembers('living_room');
+    assert.equal(groupsIteratorCalls, 4, 'onEntityRenamed must invalidate topology cache');
+
+    listeners.deviceRemoved[0]({ name: 'lamp_1' });
+    ext._getGroupMembers('living_room');
+    assert.equal(groupsIteratorCalls, 5, 'onDeviceRemoved must invalidate topology cache');
+
+    await ext.stop();
+});
+
+test('500-device large-group and unicast bursts cap post-groupcast verifications and stay fast', async () => {
+    const N = 500;
+    const bulbs = Array.from({ length: N }, (_, i) => `bulb_${String(i + 1).padStart(3, '0')}`);
+
+    // Part A: 500-device single groupcast -> 1 groupcast, verification burst capped at 64, bounded concurrency.
+    const clockA = new FakeClock();
+    const groupcastsA = [];
+    let readsStarted = 0;
+    let activeReads = 0;
+    let peakReads = 0;
+
+    const coreA = new StormShaperCore(
+        {
+            async sendGroupcast(groupId, targetState) {
+                groupcastsA.push({ groupId, targetState });
+            },
+            async sendUnicast() {},
+            async readState() {
+                readsStarted += 1;
+                activeReads += 1;
+                if (activeReads > peakReads) peakReads = activeReads;
+                await Promise.resolve();
+                activeReads -= 1;
+                return 'OFF';
+            },
+            getGroupMembers: () => bulbs,
+        },
+        {
+            coalesceWindowMs: 100,
+            verifyDelayMs: 350,
+            staggerMs: 40,
+            maxConcurrentVerifications: 2,
+            maxGroupcastVerifications: 64,
+        },
+        clockA,
+    );
+
+    const t0 = performance.now();
+    for (const id of bulbs) {
+        coreA.enqueue(id, 'OFF', ['mega_group']);
+    }
+    await clockA.advance(100);
+    assert.equal(groupcastsA.length, 1, '500-bulb burst must coalesce into 1 groupcast');
+    assert.equal(
+        coreA.getPendingVerificationCount(),
+        64,
+        'post-groupcast verification burst must be capped at maxGroupcastVerifications=64',
+    );
+    assert.equal(coreA.getStats().verificationsCapped, N - 64);
+
+    // Drain all 64 staggered verifications (350ms + 63*40ms = 2870ms).
+    await clockA.advance(5000);
+    const elapsedGroupMs = performance.now() - t0;
+
+    assert.equal(readsStarted, 64, 'only the 64 capped verifications should execute');
+    assert.ok(peakReads <= 2, `peak concurrent reads (${peakReads}) must stay <= maxConcurrentVerifications (2)`);
+    assert.equal(coreA.getPendingVerificationCount(), 0);
+    assert.equal(coreA._epochs.size, 0, 'all 500 device epochs (including capped ones) must be cleaned up');
+    assert.equal(clockA.pendingCount, 0);
+    assert.ok(elapsedGroupMs < 500, `500-device groupcast burst took ${elapsedGroupMs.toFixed(1)}ms (expected < 500ms)`);
+
+    // Part B: 500-device uncovered unicast burst with mid-queue supersedes stays O(N) and fast.
+    const clockB = new FakeClock();
+    const sentUnicasts = [];
+    let activeUnicasts = 0;
+    let peakUnicasts = 0;
+
+    const coreB = new StormShaperCore(
+        {
+            async sendGroupcast() {},
+            async sendUnicast(deviceId) {
+                activeUnicasts += 1;
+                if (activeUnicasts > peakUnicasts) peakUnicasts = activeUnicasts;
+                sentUnicasts.push(deviceId);
+                await Promise.resolve();
+                activeUnicasts -= 1;
+            },
+            async readState() {
+                return 'OFF';
+            },
+        },
+        {
+            coalesceWindowMs: 50,
+            maxConcurrentUnicasts: 2,
+        },
+        clockB,
+    );
+
+    const t1 = performance.now();
+    for (const id of bulbs) {
+        coreB.enqueue(id, 'OFF', []);
+    }
+    await clockB.advance(50);
+    // Supersede 50 devices directly out of the populated 498-entry _unicastQueue (O(1) Map deletes).
+    let supersededFromQueue = 0;
+    for (let i = 9; i < N; i += 10) {
+        if (coreB._unicastQueue.has(bulbs[i])) {
+            supersededFromQueue += 1;
+            coreB.supersede(bulbs[i]);
+        }
+    }
+    assert.ok(supersededFromQueue >= 40, 'should supersede devices directly from populated _unicastQueue');
+
+    let guard = 0;
+    while ((coreB._unicastQueue.size > 0 || coreB._activeUnicasts > 0) && guard < 200) {
+        await clockB.flushMicrotasks(20);
+        guard += 1;
+    }
+    const elapsedUnicastMs = performance.now() - t1;
+
+    assert.equal(sentUnicasts.length, N - supersededFromQueue, 'all non-superseded unicasts must be dispatched');
+    assert.ok(peakUnicasts <= 2, `peak concurrent unicasts (${peakUnicasts}) must stay <= 2`);
+    assert.equal(coreB._unicastQueue.size, 0);
+    assert.equal(coreB._epochs.size, 0);
+    assert.ok(elapsedUnicastMs < 500, `500-device unicast burst took ${elapsedUnicastMs.toFixed(1)}ms (expected < 500ms)`);
+});
