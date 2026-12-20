@@ -4,13 +4,17 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: [20, 22]
+        node-version: [20, 22, 24]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -18,5 +22,5 @@ jobs:
           node-version: ${{ matrix.node-version }}
       - name: Syntax check
         run: node --check storm_shaper.mjs
-      - name: Run unit test suite (30 tests)
+      - name: Run unit test suite
         run: node --test storm_shaper.test.mjs
